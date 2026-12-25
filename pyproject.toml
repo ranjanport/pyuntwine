@@ -11,10 +11,11 @@ dependencies = [
     "copclib>=2.6.3",
     "laspy[laszip]>=2.7.0",
     "numpy>=2.5.5",
+    "pyproj>=3.6",
 ]
 
 [project.scripts]
-pyuntwine = "pyuntwine:main"
+pyuntwine = "pyuntwine.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.14.0,<0.15.0"]
