@@ -95,7 +95,11 @@ def from_laspy(points) -> np.ndarray:
     return arr
 
 
-def quantize(arr: np.ndarray, scale: tuple[float, float, float], offset: tuple[float, float, float]) -> None:
+def quantize(
+    arr: np.ndarray,
+    scale: tuple[float, float, float],
+    offset: tuple[float, float, float],
+) -> None:
     """Snap X/Y/Z to the values that will actually be written to the output file.
 
     This must happen before computing octree voxel keys so that sampling decisions are

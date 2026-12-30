@@ -38,7 +38,9 @@ def cubify(bounds: Bounds) -> Bounds:
     (now-cubic) bounds must be used for the rest of the build (pyramid.py's VoxelInfo
     math included) -- it's not a Grid-internal concern.
     """
-    side = max(bounds.maxx - bounds.minx, bounds.maxy - bounds.miny, bounds.maxz - bounds.minz)
+    side = max(
+        bounds.maxx - bounds.minx, bounds.maxy - bounds.miny, bounds.maxz - bounds.minz
+    )
     return Bounds(
         bounds.minx,
         bounds.miny,
@@ -75,7 +77,9 @@ def calc_level(bounds: Bounds, num_points: int, cubic: bool) -> int:
 class Grid:
     """Divides ``bounds`` into a ``2**level`` cube grid and maps points to leaf voxels."""
 
-    def __init__(self, bounds: Bounds, num_points: int, level: int = -1, cubic: bool = False):
+    def __init__(
+        self, bounds: Bounds, num_points: int, level: int = -1, cubic: bool = False
+    ):
         self.bounds = bounds
         if level == -1:
             level = calc_level(bounds, num_points, cubic)

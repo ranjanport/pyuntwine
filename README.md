@@ -49,7 +49,8 @@ pyuntwine -i input.laz -o output.copc.laz --a_srs EPSG:32644 --threads 8 -v
 | `--a_srs` | Assign/override the output CRS, e.g. `EPSG:32644` |
 | `--cube` / `--no-cube` | Cubic vs native-aspect-ratio leaf grid (default: cubic, see below) |
 | `--seed` | RNG seed for the LOD sampling pass, for reproducible builds |
-| `--threads N` | Worker threads (default: 1 / sequential) |
+| `--threads N` | Worker threads for the octree pyramid build / leaf reprocessing (default: 1) |
+| `--reader-thread N` | Worker threads for reading/ingesting input files (default: 1) -- see [Threading](#threading) |
 | `-v / --verbose` | Progress logging |
 
 ### `BuildOptions` reference (library API)
@@ -62,6 +63,7 @@ pyuntwine -i input.laz -o output.copc.laz --a_srs EPSG:32644 --threads 8 -v
 | `temp_dir` | `None` (auto) | Where per-leaf-voxel intermediate files go. Set `keep_temp_dir=True` to inspect them after a build. |
 | `keep_temp_dir` | `False` | Keep the temp dir instead of deleting it on completion/error -- useful for debugging the ingest phase. |
 | `threads` | `1` | See [Threading](#threading) below. |
+| `reader_threads` | `1` | See [Threading](#threading) below. |
 
 ### The cube pitfall (read this if your output is much bigger than expected)
 
@@ -150,15 +152,42 @@ and why:
    just written into one of *its* children). This is the single trickiest piece of
    this port -- if you touch the hoist/`must_write`/reclaim logic, re-verify tree
    connectivity (see [Validating changes](#validating-changes)) before anything else.
-2. **In-memory, not a buffer-pool/thread-queue pipeline.** `epf/BufferCache.cpp` and
-   `epf/Writer.cpp` exist in C++ to bound memory and open-file-descriptor count
-   across a producer/consumer thread pool. `tempstore.py` gets the same two bounds
-   more simply (numpy lets you append whole chunks at once; a small LRU cache of
-   open file handles bounds descriptors) without needing the C++ version's
-   machinery. The trade-off: `pyramid.py` loads *all* leaf files into memory at once
-   for the merge phase, rather than streaming through a bounded buffer pool -- fine
-   for the dataset sizes this has been tested against, but a real scaling limit for
-   anything leaf-voxel-count-wise enormous (see [Known limitations](#known-limitations)).
+2. **Disk-backed, not a buffer-pool/thread-queue pipeline.** `epf/BufferCache.cpp`
+   and `epf/Writer.cpp` exist in C++ to bound memory and open-file-descriptor count
+   across a producer/consumer thread pool during ingestion; `tempstore.py` gets the
+   same two bounds more simply (numpy lets you append whole chunks at once; a small
+   LRU cache of open file handles bounds descriptors) without needing that
+   machinery. The pyramid-build phase (`pyramid.py`) mirrors untwine's own
+   `Processor::run()` more directly than it might look: an `OctantInfo` never holds
+   point data, only file paths and stat()-based counts; points are read from disk
+   only while one node is actively being processed, and whatever bubbles up to the
+   next level gets written straight back out to a new temp file rather than kept in
+   memory (matching `writeBinOutput()`). An earlier version of this port *did* load
+   every leaf file into memory up front before any merging started -- harmless on
+   moderate inputs, but a guaranteed OOM on a genuinely large one (hundreds of
+   millions of points, which is a completely ordinary input for e.g. mobile mapping
+   LIDAR), since peak memory scaled with total dataset size instead of with "how
+   much data flows through one node at a time." Verified afterwards at 75M points
+   with peak RSS not scaling anywhere near linearly with input size (2.4GB for 75M
+   points vs. 1.4GB for 25M) -- if you're chasing a memory regression here again,
+   that's the number to watch, and the usual suspect is something in `pyramid.py`
+   holding onto an array it should have let go out of scope.
+
+   This same "read it all into one array" mistake also existed in `epf._reprocess()`
+   (the oversized-leaf resplitting pass) and caused a real-world crash even after
+   the fix above: a single leaf needing reprocessing can be several million points
+   on its own -- dense real survey data throws these off regularly, nothing exotic
+   about it -- and `--threads N` runs up to N of these concurrently, so loading each
+   one whole multiplies its size by N. `_reprocess()` now streams through its input
+   file in `CHUNK_SIZE`-point batches (`np.fromfile(f, ..., count=CHUNK_SIZE)` in a
+   loop) instead of one `read_points()` call, bounding its own peak memory
+   regardless of how oversized the voxel originally was. If a future change to the
+   ingest/reprocess path reintroduces an unbounded read, a dataset with several
+   large, spatially-separated dense clusters (so each lands in its own oversized
+   leaf) run with a high `--threads` count is what will expose it -- a single huge,
+   uniform input mostly won't, since untwine's own grid sizing keeps any one *normal*
+   leaf small; it's specifically concurrent oversized-leaf reprocessing that scales
+   with thread count unless bounded like this.
 3. **GPS-time sort, ported but easy to miss.** `bu/Processor.cpp::sortChunk()`
    sorts each node's points by GPS time immediately before compressing. This was
    missed in an early version of this port and was responsible for a ~25-30%
@@ -178,13 +207,26 @@ and why:
 
 ### Threading
 
-`threads` adds thread-level parallelism within one process (not multi-process or
-distributed):
+`threads` and `reader_threads` add thread-level parallelism within one process (not
+multi-process or distributed), and are intentionally independent knobs -- reading is
+I/O/decompression-bound, the pyramid build is CPU-bound, and the right thread count
+for one says nothing about the right count for the other.
 
-- **`epf.py`**: multiple input files, and the oversized-leaf reprocessing pass, run
-  across a `ThreadPoolExecutor`. `tempstore.TempVoxelStore` is lock-protected since
-  every worker shares it.
-- **`pyramid.py`**: all octree nodes at the same depth are processed concurrently --
+- **`reader_threads`** (`epf.py`): controls reading/ingesting input files. A single
+  large file gets split into `reader_threads` point-range chunks (`seek()` +
+  `read_points()`, each on its own independent `laspy` reader instance) rather than
+  only splitting *across* separate files -- splitting across files alone would be a
+  no-op for the common case of one big input file, which is exactly the case this
+  was added for. Expect a real but *sub-linear* speedup (roughly 1.3-1.4x at 4-8
+  threads in testing, plateauing or slightly regressing beyond that): how much of
+  this actually parallelizes depends on whether the LAZ backend in use releases the
+  GIL during decompression, which `laszip` only does partially. If a future LAZ
+  backend releases the GIL more fully, this should scale better without any change
+  on this side.
+- **`threads`** (`epf.py`, `pyramid.py`): the oversized-leaf reprocessing pass in
+  `epf.py` runs across a `ThreadPoolExecutor`; `tempstore.TempVoxelStore` is
+  lock-protected since every worker shares it. In `pyramid.py`, all octree nodes at
+  the same depth are processed concurrently --
   they only depend on the depth below, which is already resolved by the time a wave
   starts. Each node gets its own RNG sub-stream from `SeedSequence.spawn()`, so
   output is identical regardless of `threads` or scheduling order.
@@ -231,10 +273,14 @@ confidence each step buys you:
   both; this port only targets the single-file COPC path).
 - **No extra/custom dimension passthrough** -- only the fixed set of common LAS
   dimensions listed above is carried through.
-- **Single-process, in-memory pyramid build** -- see deviation #2 above. Leaf voxels
-  are capped at ~100k points each (`grid.MAX_POINTS_PER_NODE`), but all of them are
-  held in memory at once during the merge phase. `threads` parallelizes CPU work
-  within that one process; it does not change this memory bound.
+- **Single-process, disk-backed pyramid build** -- see deviation #2 above. Memory is
+  bounded by how much data flows through one node at a time (leaf voxels are capped
+  at ~100k points each via `grid.MAX_POINTS_PER_NODE`, deeper after reprocessing),
+  not by total dataset size -- but it's still one process. `threads` parallelizes
+  CPU work within that one process; it doesn't add multi-process/distributed
+  scaling, and a single pathologically oversized voxel (reprocessed on its own, but
+  still read as one array at that step) sets a floor on peak memory regardless of
+  overall dataset size.
 - **No automated tests** -- see [Validating changes](#validating-changes) for the
   manual methodology to use until that changes.
 

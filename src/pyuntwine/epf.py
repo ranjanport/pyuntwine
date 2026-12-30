@@ -17,10 +17,11 @@ from pathlib import Path
 from typing import Sequence
 
 import laspy
+import numpy as np
 
 from . import schema
 from .grid import Bounds, Grid, MAX_POINTS_PER_NODE, reprocess_level
-from .tempstore import TempVoxelStore, read_points
+from .tempstore import TempVoxelStore
 
 logger = logging.getLogger(__name__)
 
@@ -93,14 +94,89 @@ def _process_file(
             store.append_many(keys, arr, grid.max_level)
 
 
-def _reprocess(key, path: Path, num_points: int, grid: Grid, store: TempVoxelStore) -> None:
+def _process_range(
+    path: str | Path,
+    grid: Grid,
+    store: TempVoxelStore,
+    scale: tuple[float, float, float],
+    offset: tuple[float, float, float],
+    start: int,
+    count: int,
+) -> None:
+    """Same as _process_file, but reads only points [start, start + count).
+
+    Used by --reader-thread to split a single (possibly huge) file into several
+    independently-read ranges: each worker opens its own laspy reader, so this gets
+    real parallel decompression, not just parallelism across separate files. LAS/LAZ
+    support point-indexed seeking (laspy's LazBackend.seek), so this works for both.
+    """
+    with laspy.open(str(path)) as reader:
+        if start:
+            reader.seek(start)
+        remaining = count
+        while remaining > 0:
+            chunk = reader.read_points(min(CHUNK_SIZE, remaining))
+            if len(chunk) == 0:
+                break
+            arr = schema.from_laspy(chunk)
+            schema.quantize(arr, scale, offset)
+            keys = grid.keys(arr["X"], arr["Y"], arr["Z"])
+            store.append_many(keys, arr, grid.max_level)
+            remaining -= len(chunk)
+
+
+def _file_point_count(path: str | Path) -> int:
+    with laspy.open(str(path)) as reader:
+        return reader.header.point_count
+
+
+def _plan_read_tasks(
+    files_with_counts: list[tuple[str | Path, int]], reader_threads: int
+) -> list[tuple[str | Path, int, int]]:
+    """Splits file(s) into roughly ``reader_threads`` equal-sized (path, start, count)
+    read tasks, so a single large file benefits from --reader-thread just as much as
+    many separate files do -- without this, "--reader-thread N" would be a no-op
+    whenever there's only one input file, which for a single giant LAS/LAZ (the
+    common case this was added for) is exactly when it matters most.
+    """
+    total = sum(c for _, c in files_with_counts)
+    if reader_threads <= 1 or total == 0:
+        return [(f, 0, c) for f, c in files_with_counts]
+
+    target = max(1, -(-total // reader_threads))  # ceil(total / reader_threads)
+    tasks: list[tuple[str | Path, int, int]] = []
+    for f, count in files_with_counts:
+        start = 0
+        remaining = count
+        while remaining > 0:
+            n = min(target, remaining)
+            tasks.append((f, start, n))
+            start += n
+            remaining -= n
+    return tasks
+
+
+def _reprocess(
+    key, path: Path, num_points: int, grid: Grid, store: TempVoxelStore
+) -> None:
     extra = reprocess_level(num_points)
     if extra <= 0:
         return
     sub_grid = Grid(grid.bounds, 0, level=grid.max_level + extra)
-    arr = read_points(path, schema.POINT_DTYPE)
-    keys = sub_grid.keys(arr["X"], arr["Y"], arr["Z"])
-    store.append_many(keys, arr, sub_grid.max_level)
+
+    # Stream through the oversized voxel in bounded chunks rather than reading it
+    # all in one array. A voxel needing reprocessing can easily be several million
+    # points (tens-hundreds of MB) on its own; with --threads N running up to N of
+    # these concurrently, loading each one whole multiplies that by N and is exactly
+    # what caused real-world OOMs (dense survey data regularly produces several such
+    # voxels at once -- there's nothing exotic about it).
+    with open(path, "rb") as f:
+        while True:
+            arr = np.fromfile(f, dtype=schema.POINT_DTYPE, count=CHUNK_SIZE)
+            if len(arr) == 0:
+                break
+            keys = sub_grid.keys(arr["X"], arr["Y"], arr["Z"])
+            store.append_many(keys, arr, sub_grid.max_level)
     path.unlink()
 
 
@@ -110,6 +186,7 @@ def run(
     summary: InputSummary,
     cubic: bool = False,
     threads: int = 1,
+    reader_threads: int = 1,
 ) -> int:
     """Runs phases 1 (ingest) and the leaf reprocess pass. Returns the leaf grid level."""
     grid = Grid(summary.bounds, summary.num_points, level=-1, cubic=cubic)
@@ -117,19 +194,39 @@ def run(
 
     # Largest files first, same rationale as untwine's Epf::run(): with multiple
     # threads, this keeps the slowest file from being the last one started.
-    sorted_files = sorted(input_files, key=lambda f: Path(f).stat().st_size, reverse=True)
+    sorted_files = sorted(
+        input_files, key=lambda f: Path(f).stat().st_size, reverse=True
+    )
 
-    def process_one(f):
-        logger.info("Processing %s", f)
-        _process_file(f, grid, store, summary.scale, summary.offset)
-
-    if threads > 1 and len(sorted_files) > 1:
-        with ThreadPoolExecutor(max_workers=threads) as pool:
+    if reader_threads > 1:
+        counts = [_file_point_count(f) for f in sorted_files]
+        tasks = _plan_read_tasks(list(zip(sorted_files, counts)), reader_threads)
+        logger.info(
+            "Reading %d input file(s) as %d range(s) with %d reader thread(s)",
+            len(sorted_files),
+            len(tasks),
+            reader_threads,
+        )
+        with ThreadPoolExecutor(max_workers=reader_threads) as pool:
+            futures = [
+                pool.submit(
+                    _process_range,
+                    f,
+                    grid,
+                    store,
+                    summary.scale,
+                    summary.offset,
+                    start,
+                    count,
+                )
+                for f, start, count in tasks
+            ]
             # list() to force exceptions in worker threads to surface here.
-            list(pool.map(process_one, sorted_files))
+            list(f.result() for f in futures)
     else:
         for f in sorted_files:
-            process_one(f)
+            logger.info("Processing %s", f)
+            _process_file(f, grid, store, summary.scale, summary.offset)
     store.close_all()
 
     point_size = schema.POINT_DTYPE.itemsize

@@ -33,11 +33,20 @@ class BuildOptions:
     keep_temp_dir: bool = False
     """Keep the temp dir around after the build for debugging."""
     threads: int = 1
-    """Number of worker threads. Used for ingesting multiple input files (and
-    reprocessing oversized leaves) in epf.py, and for processing all octree nodes at
-    a given depth concurrently in pyramid.py (nodes at the same depth never depend on
-    each other, only on the depth below). Defaults to 1 (sequential) -- untwine's own
-    CLI doesn't expose a thread count at all, so there's no "real" default to match."""
+    """Number of worker threads for reprocessing oversized leaves in epf.py, and for
+    processing all octree nodes at a given depth concurrently in pyramid.py (nodes at
+    the same depth never depend on each other, only on the depth below). Defaults to
+    1 (sequential) -- untwine's own CLI doesn't expose a thread count at all, so
+    there's no "real" default to match. See also ``reader_threads``, which controls
+    reading/ingesting input files specifically -- the two are independent."""
+    reader_threads: int = 1
+    """Number of worker threads for reading/ingesting input LAS/LAZ files in epf.py.
+    Kept separate from ``threads`` because reading is I/O- and decompression-bound
+    rather than CPU-bound like the pyramid build, so the right thread count for each
+    isn't necessarily the same. A single large input file is split into
+    ``reader_threads`` point-range chunks (each opened and seeked independently) so
+    this still helps even when there's only one input file -- splitting *across*
+    files alone would be a no-op in that (common) case."""
 
 
 def _resolve_wkt(a_srs: str | None, fallback_wkt: str) -> str:
@@ -83,9 +92,18 @@ def build(
     Path(temp_dir).mkdir(parents=True, exist_ok=True)
     try:
         logger.info(
-            "Ingesting %d points into leaf voxels (temp dir: %s)", summary.num_points, temp_dir
+            "Ingesting %d points into leaf voxels (temp dir: %s)",
+            summary.num_points,
+            temp_dir,
         )
-        level = epf.run(input_files, temp_dir, summary, cubic=options.cube, threads=options.threads)
+        level = epf.run(
+            input_files,
+            temp_dir,
+            summary,
+            cubic=options.cube,
+            threads=options.threads,
+            reader_threads=options.reader_threads,
+        )
         logger.info("Leaf grid level: %d", level)
 
         from .tempstore import TempVoxelStore

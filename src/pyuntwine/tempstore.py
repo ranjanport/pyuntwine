@@ -30,7 +30,9 @@ DEFAULT_MAX_OPEN_FILES = 512
 class TempVoxelStore:
     """Appends point records to ``<tempdir>/<level>-<x>-<y>-<z>.bin`` files."""
 
-    def __init__(self, directory: str | Path, max_open_files: int = DEFAULT_MAX_OPEN_FILES):
+    def __init__(
+        self, directory: str | Path, max_open_files: int = DEFAULT_MAX_OPEN_FILES
+    ):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self._max_open = max_open_files
@@ -65,12 +67,16 @@ class TempVoxelStore:
         order = np.lexsort((keys[:, 2], keys[:, 1], keys[:, 0]))
         sorted_keys = keys[order]
         sorted_arr = arr[order]
-        boundaries = np.nonzero(np.any(np.diff(sorted_keys, axis=0) != 0, axis=1))[0] + 1
+        boundaries = (
+            np.nonzero(np.any(np.diff(sorted_keys, axis=0) != 0, axis=1))[0] + 1
+        )
         starts = np.concatenate(([0], boundaries))
         ends = np.concatenate((boundaries, [len(sorted_arr)]))
         for start, end in zip(starts, ends):
             xi, yi, zi = sorted_keys[start]
-            self.append(VoxelKey(level, int(xi), int(yi), int(zi)), sorted_arr[start:end])
+            self.append(
+                VoxelKey(level, int(xi), int(yi), int(zi)), sorted_arr[start:end]
+            )
 
     def close_all(self) -> None:
         with self._lock:

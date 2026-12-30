@@ -97,7 +97,9 @@ class CopcWriter:
 
         with self._lock:
             self._update_stats(points)
-            self._writer.AddNode(copc_key, copclib.VectorChar(raw), copclib.VoxelKey(0, 0, 0, 0))
+            self._writer.AddNode(
+                copc_key, copclib.VectorChar(raw), copclib.VoxelKey(0, 0, 0, 0)
+            )
 
     def _update_stats(self, points: np.ndarray) -> None:
         self._point_count += len(points)

@@ -24,7 +24,9 @@ CELL_COUNT = 128
 _SQRT3 = math.sqrt(3)
 
 
-def voxel_bounds(key: VoxelKey, bounds: Bounds) -> tuple[float, float, float, float, float, float]:
+def voxel_bounds(
+    key: VoxelKey, bounds: Bounds
+) -> tuple[float, float, float, float, float, float]:
     cells = 2**key.d
     xwidth = (bounds.maxx - bounds.minx) / cells
     ywidth = (bounds.maxy - bounds.miny) / cells
